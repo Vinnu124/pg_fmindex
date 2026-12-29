@@ -1,5 +1,8 @@
 # pg_fmindex
 
+[![CI](https://github.com/Vinnu124/pg_fmindex/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Vinnu124/pg_fmindex/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-brightgreen)](LICENSE)
+
 A Postgres index that makes `LIKE '%text%'` and `ILIKE '%text%'` fast.
 
 ```sql
@@ -110,7 +113,10 @@ For another version, for example 17, use `--pg17` in the second command and add
   per index. Other searches, such as regex (`~`), still work but do not use it.
 - On SSDs, set `random_page_cost = 1.1`. With the default of 4, Postgres may skip
   the index for common words.
-- Raise `maintenance_work_mem` before indexing a large table.
+- Raise `maintenance_work_mem` before indexing a large table. It limits the size of a
+  segment (64 MB allows 11 MB of text), and a search has to look into every segment.
+- VACUUM can use more than `maintenance_work_mem` to clean up a segment that was built
+  with a higher setting: about 6x the segment's text, once half of its rows are deleted.
 - The index takes 0.8-1.8x the size of the text. The file can reach twice its live
   size after merges. `REINDEX` shrinks it.
 - A search on a standby can fail with "conflict with recovery". Retry it.
