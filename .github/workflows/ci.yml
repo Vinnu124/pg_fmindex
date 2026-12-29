@@ -1,0 +1,52 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Postgres ${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 17, 18, 19]
+    env:
+      PG: ${{ matrix.pg }}
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Postgres
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common libclang-dev python3-venv
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-$PG" "postgresql-server-dev-$PG"
+          # cargo pgrx installs the extension as the current user
+          sudo chmod -R a+w "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
+
+      - name: Install Rust and cargo-pgrx
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal -c rustfmt -c clippy
+          rustup default 1.99.1
+          cargo install --locked cargo-pgrx --version 0.20.1
+          cargo pgrx init "--pg$PG" "$PG_CONFIG"
+
+      - name: Lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --no-default-features --features "pg$PG" -- -D warnings
+
+      - name: Unit tests
+        run: cargo pgrx test "pg$PG" --no-default-features
+
+      - name: Crash, concurrency and replication tests
+        run: |
+          cargo pgrx install --release --no-default-features --features "pg$PG" --pg-config "$PG_CONFIG"
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install 'psycopg[binary]'
+          /tmp/venv/bin/python tests/e2e.py
