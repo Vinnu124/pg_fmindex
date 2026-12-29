@@ -6,11 +6,14 @@
 
 use crate::fm::{PAGE_BYTES, Page};
 use crate::storage::*;
-use pgrx::pg_sys;
+use pgrx::{pg_sys, prelude::*};
 
 const MAGIC: u32 = 0x464d_4958;
-const VERSION: u32 = 2;
-pub const MAX_SEGMENTS: usize = 300;
+const VERSION: u32 = 3;
+/// Segments listed in the metapage itself.
+const MAX_RECENT: usize = 300;
+const SEGMENT_BYTES: usize = 20;
+const SEGMENTS_PER_PAGE: usize = PAGE_BYTES / SEGMENT_BYTES;
 const MAX_FREE: usize = 120;
 /// Pages set aside at a time for the pending list.
 const RESERVE: u32 = 64;
@@ -53,7 +56,12 @@ struct Free {
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Meta {
-    pub segments: Vec<SegmentRef>,
+    /// The newest segments. See [`Meta::segments`] for all of them.
+    recent: Vec<SegmentRef>,
+    /// Blocks listing the older segments, once there are too many for this
+    /// page. Never modified: a changed list goes to new blocks.
+    older: Extent,
+    older_count: u32,
     free: Vec<Free>,
     /// Receives new rows.
     pub active: Pending,
@@ -61,9 +69,10 @@ pub struct Meta {
     pub sealed: Pending,
     /// Blocks for the next pending pages.
     reserve: Extent,
-    /// Blocks of an unfinished segment. Only the merge lock holder uses it, so
-    /// anything found here when taking that lock was abandoned.
-    pub building: Extent,
+    /// Blocks of an unfinished segment and an unfinished list of segments. Only
+    /// the merge lock holder uses them, so anything found here when taking that
+    /// lock was abandoned.
+    pub building: [Extent; 2],
     /// Counts reuses of freed blocks, so scans on a standby can detect them.
     pub reuses: u64,
 }
@@ -79,6 +88,13 @@ impl Writer<'_> {
         self.u32(v as u32);
         self.u32((v >> 32) as u32);
     }
+    fn extent(&mut self, e: Extent) {
+        self.u32(e.start);
+        self.u32(e.len);
+    }
+    fn segment(&mut self, s: &SegmentRef) {
+        [s.start, s.pages, s.docs, s.text, s.dead].into_iter().for_each(|v| self.u32(v));
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -91,32 +107,52 @@ impl Reader<'_> {
     fn u64(&mut self) -> u64 {
         self.u32() as u64 | (self.u32() as u64) << 32
     }
+    fn extent(&mut self) -> Extent {
+        Extent { start: self.u32(), len: self.u32() }
+    }
+    fn segment(&mut self) -> SegmentRef {
+        SegmentRef { start: self.u32(), pages: self.u32(), docs: self.u32(), text: self.u32(), dead: self.u32() }
+    }
 }
 
-const _: () = assert!(128 + MAX_SEGMENTS * 20 + MAX_FREE * 16 <= PAGE_BYTES);
+const _: () = assert!(128 + MAX_RECENT * SEGMENT_BYTES + MAX_FREE * 16 <= PAGE_BYTES);
+
+/// Blocks needed to list `segments` outside the metapage; 0 if they fit in it.
+pub fn list_pages(segments: &[SegmentRef]) -> u32 {
+    if segments.len() <= MAX_RECENT { 0 } else { segments.len().div_ceil(SEGMENTS_PER_PAGE) as u32 }
+}
+
+/// Passes the pages of such a list to `sink`.
+pub fn emit_list(segments: &[SegmentRef], mut sink: impl FnMut(&Page)) {
+    for chunk in segments.chunks(SEGMENTS_PER_PAGE) {
+        let mut page = [0u8; PAGE_BYTES];
+        let mut w = Writer(&mut page);
+        chunk.iter().for_each(|s| w.segment(s));
+        sink(&page);
+    }
+}
 
 impl Meta {
     pub fn encode(&self) -> Page {
         let mut page = [0u8; PAGE_BYTES];
         let mut w = Writer(&mut page);
-        for v in [MAGIC, VERSION, self.segments.len() as u32, self.free.len() as u32] {
+        for v in [MAGIC, VERSION, self.recent.len() as u32, self.free.len() as u32] {
             w.u32(v);
         }
         w.u64(self.reuses);
-        for e in [self.reserve, self.building] {
-            w.u32(e.start);
-            w.u32(e.len);
+        for e in [self.reserve, self.building[0], self.building[1], self.older] {
+            w.extent(e);
         }
+        w.u32(self.older_count);
         for p in [self.active, self.sealed] {
             [p.head, p.tail, p.tail_used, p.docs].into_iter().for_each(|v| w.u32(v));
             w.u64(p.bytes);
         }
-        for s in &self.segments {
-            [s.start, s.pages, s.docs, s.text, s.dead].into_iter().for_each(|v| w.u32(v));
+        for s in &self.recent {
+            w.segment(s);
         }
         for f in &self.free {
-            w.u32(f.extent.start);
-            w.u32(f.extent.len);
+            w.extent(f.extent);
             w.u64(f.xid);
         }
         page
@@ -124,30 +160,85 @@ impl Meta {
 
     fn decode(page: &Page) -> Self {
         let mut r = Reader(page);
-        let (magic, version, segments, free) = (r.u32(), r.u32(), r.u32() as usize, r.u32() as usize);
-        if magic != MAGIC || segments > MAX_SEGMENTS || free > MAX_FREE {
-            corrupt("bad metapage");
-        }
-        if version != VERSION {
+        let (magic, version, recent, free) = (r.u32(), r.u32(), r.u32() as usize, r.u32() as usize);
+        if magic == MAGIC && version != VERSION {
             corrupt("index was built by an incompatible version");
         }
+        if magic != MAGIC || recent > MAX_RECENT || free > MAX_FREE {
+            corrupt("bad metapage");
+        }
         let reuses = r.u64();
-        let mut extent = || Extent { start: r.u32(), len: r.u32() };
-        let (reserve, building) = (extent(), extent());
+        let (reserve, building, older) = (r.extent(), [r.extent(), r.extent()], r.extent());
+        let older_count = r.u32();
+        if older_count as usize > older.len as usize * SEGMENTS_PER_PAGE {
+            corrupt("bad metapage");
+        }
         let mut pending =
             || Pending { head: r.u32(), tail: r.u32(), tail_used: r.u32(), docs: r.u32(), bytes: r.u64() };
         let (active, sealed) = (pending(), pending());
-        let segments = (0..segments)
-            .map(|_| SegmentRef { start: r.u32(), pages: r.u32(), docs: r.u32(), text: r.u32(), dead: r.u32() })
-            .collect();
-        let free = (0..free).map(|_| Free { extent: Extent { start: r.u32(), len: r.u32() }, xid: r.u64() }).collect();
-        Meta { segments, free, active, sealed, reserve, building, reuses }
+        let recent = (0..recent).map(|_| r.segment()).collect();
+        let free = (0..free).map(|_| Free { extent: r.extent(), xid: r.u64() }).collect();
+        Meta { recent, older, older_count, free, active, sealed, reserve, building, reuses }
     }
 
     /// Reads a consistent copy.
     pub unsafe fn read(index: pg_sys::Relation) -> Self {
         let page = unsafe { read_shared(index, 0) };
         Self::decode(&page)
+    }
+
+    /// All segments, oldest first.
+    pub unsafe fn segments(&self, index: pg_sys::Relation) -> Vec<SegmentRef> {
+        let mut all = Vec::with_capacity(self.segment_count());
+        for i in 0..self.older_count.div_ceil(SEGMENTS_PER_PAGE as u32) {
+            let page = unsafe { read_shared(index, self.older.start + i) };
+            let mut r = Reader(&page[..]);
+            let left = self.older_count as usize - all.len();
+            all.extend((0..left.min(SEGMENTS_PER_PAGE)).map(|_| r.segment()));
+        }
+        if self.older_count > 0 {
+            unsafe { self.check_conflict(index) };
+        }
+        all.extend_from_slice(&self.recent);
+        all
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.older_count as usize + self.recent.len()
+    }
+
+    /// On a primary, blocks a scan may be reading are never reused. A standby
+    /// replays the reuse without knowing about the scan, which has to notice.
+    pub unsafe fn check_conflict(&self, index: pg_sys::Relation) {
+        if unsafe { pg_sys::RecoveryInProgress() && Meta::read(index).reuses != self.reuses } {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+                "canceling statement due to conflict with recovery",
+                "The fmindex changed during the scan. Retry the query."
+            );
+        }
+    }
+
+    /// Whether `segments` can be stored by changing the metapage alone, given
+    /// the current list.
+    pub fn extends_older(&self, current: &[SegmentRef], segments: &[SegmentRef]) -> bool {
+        let n = self.older_count as usize;
+        n > 0 && segments.len() <= n + MAX_RECENT && segments.get(..n) == Some(&current[..n])
+    }
+
+    /// Lists `segments`, keeping the older ones where they are.
+    pub fn set_recent(&mut self, segments: &[SegmentRef]) {
+        self.recent = segments[self.older_count as usize..].to_vec();
+    }
+
+    /// Lists `segments` using `list`, the [`list_pages`] blocks that
+    /// [`emit_list`] was written to. Returns the blocks of the previous list.
+    pub fn set_segments(&mut self, segments: &[SegmentRef], list: Extent) -> Extent {
+        let outside = if list.len > 0 { segments.len() } else { 0 };
+        self.older_count = outside as u32;
+        self.recent = segments[outside..].to_vec();
+        std::mem::replace(&mut self.older, list)
     }
 
     /// Marks blocks reusable once no running transaction can be reading them.
@@ -198,10 +289,10 @@ impl Meta {
         });
     }
 
-    /// All blocks accounted for, except the metapage and the pending pages.
+    /// All blocks accounted for, except the metapage, segments and pending pages.
     pub fn extents(&self) -> Vec<Extent> {
-        let segments = self.segments.iter().map(|s| Extent { start: s.start, len: s.pages });
-        segments.chain(self.free.iter().map(|f| f.extent)).chain([self.reserve, self.building]).collect()
+        let free = self.free.iter().map(|f| f.extent);
+        free.chain([self.reserve, self.older]).chain(self.building).collect()
     }
 
     pub fn free_pages(&self) -> u32 {
@@ -266,13 +357,14 @@ impl MetaLock {
         unsafe { self.commit_with(None) }
     }
 
-    /// Allocates blocks for a new segment and records them as being built.
-    pub unsafe fn start_building(&mut self, len: u32) -> Extent {
+    /// Allocates blocks for a new segment (`slot` 0) or list of segments (1) and
+    /// records them as being built.
+    pub unsafe fn start_building(&mut self, slot: usize, len: u32) -> Extent {
         unsafe {
-            self.meta.building = self.meta.allocate(self.index, len);
+            self.meta.building[slot] = self.meta.allocate(self.index, len);
             self.commit();
         }
-        self.meta.building
+        self.meta.building[slot]
     }
 
     /// Consecutive blocks for `n` pending pages. They stay reserved until the

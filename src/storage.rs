@@ -1,7 +1,7 @@
 //! Buffer access and segment pages.
 
 use crate::fm::{PAGE_BYTES, Page, Segment, Store};
-use crate::meta::{Meta, SegmentRef};
+use crate::meta::SegmentRef;
 use pgrx::{pg_sys, prelude::*};
 
 /// Page contents start after the (MAXALIGNed) standard page header.
@@ -191,13 +191,25 @@ impl Pages {
     /// # Safety
     /// `index` must stay open for as long as the value lives.
     pub unsafe fn new(index: pg_sys::Relation) -> Self {
-        let max_slots = Self::max_slots();
+        let max_slots = unsafe { Self::slots_for(index) };
         Pages { index, slots: vec![EMPTY; max_slots.min(64)], max_slots, misses: 0 }
     }
 
-    /// Most pages one scan may pin: never more than 1/64 of shared_buffers.
-    pub fn max_slots() -> usize {
-        1 << (unsafe { pg_sys::NBuffers } / 64).clamp(4, 8192).ilog2()
+    /// Most pages one scan may pin: 1/64 of shared_buffers, or for a temporary
+    /// table 1/4 of temp_buffers, which no other session uses.
+    unsafe fn slots_for(index: pg_sys::Relation) -> usize {
+        let share = unsafe {
+            if (*(*index).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_TEMP as std::ffi::c_char {
+                pg_sys::num_temp_buffers / 4
+            } else {
+                pg_sys::NBuffers / 64
+            }
+        };
+        1 << share.clamp(4, 8192).ilog2()
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
     }
 
     #[inline]
@@ -271,8 +283,8 @@ impl OpenSegment {
             Err(e) => corrupt(e),
         }
     }
-    pub fn all(pages: &mut Pages, meta: &Meta) -> Vec<Self> {
-        meta.segments.iter().map(|s| Self::open(pages, s)).collect()
+    pub fn all(pages: &mut Pages, segments: &[SegmentRef]) -> Vec<Self> {
+        segments.iter().map(|s| Self::open(pages, s)).collect()
     }
     pub fn store<'a>(&self, pages: &'a mut Pages) -> SegmentPages<'a> {
         SegmentPages { pages, start: self.start }

@@ -146,9 +146,10 @@ fn fmindex_stats(
 > {
     check_is_fmindex(&index);
     let m = unsafe { meta::Meta::read(index.as_ptr()) };
-    let sum = |f: fn(&meta::SegmentRef) -> u32| m.segments.iter().map(|s| f(s) as i64).sum::<i64>();
+    let segments = unsafe { m.segments(index.as_ptr()) };
+    let sum = |f: fn(&meta::SegmentRef) -> u32| segments.iter().map(|s| f(s) as i64).sum::<i64>();
     TableIterator::once((
-        m.segments.len() as i32,
+        segments.len() as i32,
         sum(|s| s.docs - s.dead),
         sum(|s| s.dead),
         sum(|s| s.text),

@@ -1,7 +1,7 @@
 //! Turning pending rows into segments, merging segments, and VACUUM.
 
 use crate::fm::Builder;
-use crate::meta::{Extent, MAX_SEGMENTS, Meta, MetaLock, Pending, SegmentRef};
+use crate::meta::{Extent, Meta, MetaLock, Pending, SegmentRef, emit_list, list_pages};
 use crate::pending::Contents;
 use crate::storage::*;
 use pgrx::{pg_sys, prelude::*};
@@ -29,11 +29,11 @@ impl MergeLock {
     }
     unsafe fn acquired(index: pg_sys::Relation) -> Self {
         unsafe {
-            if Meta::read(index).building.len > 0 {
+            if Meta::read(index).building.iter().any(|b| b.len > 0) {
                 // Left by a crash or an error. No scan ever saw these blocks.
                 let mut lock = MetaLock::take(index);
                 let abandoned = std::mem::take(&mut lock.meta.building);
-                lock.meta.release_unseen(abandoned);
+                abandoned.into_iter().for_each(|b| lock.meta.release_unseen(b));
                 lock.commit();
             }
         }
@@ -67,10 +67,12 @@ impl MergeLock {
                 rows.push(tid, text);
             }
             let new = self.write(rows);
-            let mut lock = MetaLock::take(index);
-            lock.meta.sealed = Pending::default();
-            lock.meta.release(contents.extents());
-            self.install(&mut lock, new);
+            let mut segments = Meta::read(index).segments(index);
+            segments.extend(new);
+            self.install(&segments, |meta| {
+                meta.sealed = Pending::default();
+                meta.release(contents.extents());
+            });
             more
         }
     }
@@ -84,7 +86,7 @@ impl MergeLock {
         let docs = rows.tids.len();
         let image = rows.builder.finish().unwrap_or_else(|e| error!("fmindex: {e}"));
         let pages = image.pages() + tid_pages(docs);
-        let Extent { start, .. } = unsafe { MetaLock::take(self.0).start_building(pages) };
+        let Extent { start, .. } = unsafe { MetaLock::take(self.0).start_building(0, pages) };
         let mut block = start;
         emit_segment(&image, &rows.tids, |p| {
             pgrx::check_for_interrupts();
@@ -95,23 +97,42 @@ impl MergeLock {
         Some(SegmentRef { start, pages, docs: docs as u32, text, dead: 0 })
     }
 
-    unsafe fn install(&self, lock: &mut MetaLock, new: Option<SegmentRef>) {
-        if lock.meta.segments.len() + new.iter().len() > MAX_SEGMENTS {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-                "fmindex: too many segments",
-                "Raise maintenance_work_mem and run VACUUM or REINDEX."
-            );
+    /// Replaces the list of segments, together with another change to the
+    /// metapage. Only the merge lock holder changes the list.
+    unsafe fn install(&self, segments: &[SegmentRef], change: impl FnOnce(&mut Meta)) {
+        let index = self.0;
+        unsafe {
+            let before = Meta::read(index);
+            let list = if before.extends_older(&before.segments(index), segments) {
+                None
+            } else if list_pages(segments) == 0 {
+                Some(Extent::default())
+            } else {
+                let list = MetaLock::take(index).start_building(1, list_pages(segments));
+                let mut block = list.start;
+                emit_list(segments, |p| {
+                    write_page(index, block, p);
+                    block += 1;
+                });
+                Some(list)
+            };
+            let mut lock = MetaLock::take(index);
+            match list {
+                None => lock.meta.set_recent(segments),
+                Some(list) => {
+                    let old = lock.meta.set_segments(segments, list);
+                    lock.meta.release([old]);
+                }
+            }
+            lock.meta.building = Default::default();
+            change(&mut lock.meta);
+            lock.commit();
         }
-        lock.meta.building = Extent::default();
-        lock.meta.segments.extend(new);
-        unsafe { lock.commit() };
     }
 
     /// Merges similar-sized segments until none are left to merge.
     pub unsafe fn merge(&self) {
-        while let Some(group) = choose(&unsafe { Meta::read(self.0) }.segments, memory_limit()) {
+        while let Some(group) = choose(&unsafe { Meta::read(self.0).segments(self.0) }, memory_limit()) {
             unsafe { self.merge_group(&group) };
         }
     }
@@ -120,14 +141,16 @@ impl MergeLock {
         let index = self.0;
         unsafe {
             let mut rows = Rows::default();
-            for seg in group {
+            for seg in group.iter().filter(|s| s.dead < s.docs) {
                 read_segment(index, seg, |tid, text| rows.push(tid, text));
             }
             let new = self.write(rows);
-            let mut lock = MetaLock::take(index);
-            lock.meta.segments.retain(|s| group.iter().all(|g| g.start != s.start));
-            lock.meta.release(group.iter().map(|g| Extent { start: g.start, len: g.pages }));
-            self.install(&mut lock, new);
+            let mut segments = Meta::read(index).segments(index);
+            segments.retain(|s| group.iter().all(|g| g.start != s.start));
+            segments.extend(new);
+            self.install(&segments, |meta| {
+                meta.release(group.iter().map(|g| Extent { start: g.start, len: g.pages }));
+            });
         }
     }
 }
@@ -175,10 +198,12 @@ pub unsafe fn check(index: pg_sys::Relation) -> u32 {
             }
             used.extend(contents.extents());
         }
-        for seg in &meta.segments {
+        for seg in &meta.segments(index) {
+            used.push(Extent { start: seg.start, len: seg.pages });
             let mut live = 0;
             read_segment(index, seg, |_, _| live += 1);
-            if live + seg.dead != seg.docs {
+            // An interrupted VACUUM clears rows without counting them.
+            if live + seg.dead > seg.docs {
                 corrupt("wrong number of rows in a segment");
             }
         }
@@ -216,11 +241,16 @@ pub fn memory_limit() -> u64 {
     (budget / BUILD_BYTES_PER_CHAR).min(crate::fm::MAX_TEXT) as u64
 }
 
-/// Picks segments to rewrite together: one that is mostly dead, or enough of
+/// Picks segments to rewrite together: one with many dead rows, or enough of
 /// similar size. Each row is then rewritten O(log(index size)) times.
+///
+/// A segment built with more memory than `limit` allows now is still rewritten
+/// once half of it is dead. That takes about as much memory as building it did,
+/// but otherwise its deleted text would stay forever.
 fn choose(segments: &[SegmentRef], limit: u64) -> Option<Vec<SegmentRef>> {
     let live = |s: &SegmentRef| s.text as u64 * (s.docs - s.dead) as u64 / s.docs.max(1) as u64;
-    if let Some(s) = segments.iter().find(|s| s.dead == s.docs || s.dead * 3 > s.docs && s.text as u64 <= limit) {
+    let too_dead = |s: &&SegmentRef| s.dead as u64 * if s.text as u64 <= limit { 3 } else { 2 } > s.docs as u64;
+    if let Some(s) = segments.iter().find(too_dead) {
         return Some(vec![*s]);
     }
     let level = |s: &SegmentRef| (live(s) >> 20).max(1).ilog(FANOUT as u64);
@@ -244,7 +274,7 @@ pub unsafe fn after_insert(index: pg_sys::Relation, far_over: bool) {
         let lock = if far_over { Some(MergeLock::wait(index)) } else { MergeLock::try_take(index) };
         if let Some(lock) = lock {
             lock.flush();
-            if Meta::read(index).segments.len() >= INSERT_MERGES_AT {
+            if Meta::read(index).segment_count() >= INSERT_MERGES_AT {
                 lock.merge();
             }
         }
@@ -281,8 +311,10 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
         lock.flush();
         (*stats).num_index_tuples = 0.0;
         let mut pages = Pages::new(index);
-        for seg in Meta::read(index).segments {
-            let open = OpenSegment::open(&mut pages, &seg);
+        let mut segments = Meta::read(index).segments(index);
+        let mut changed = false;
+        for seg in &mut segments {
+            let open = OpenSegment::open(&mut pages, seg);
             let mut cleared = 0;
             for (i, block) in open.tid_blocks().enumerate() {
                 vacuum_delay_point();
@@ -305,13 +337,11 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                     cleared += dead.len() as u32;
                 }
             }
-            if cleared != seg.dead {
-                let mut m = MetaLock::take(index);
-                if let Some(s) = m.meta.segments.iter_mut().find(|s| s.start == seg.start) {
-                    s.dead = cleared;
-                }
-                m.commit();
-            }
+            changed |= cleared != seg.dead;
+            seg.dead = cleared;
+        }
+        if changed {
+            lock.install(&segments, |_| {});
         }
         stats
     }
@@ -332,7 +362,7 @@ pub unsafe extern "C-unwind" fn amvacuumcleanup(
         let stats = if stats.is_null() { PgBox::<pg_sys::IndexBulkDeleteResult>::alloc0().into_pg() } else { stats };
         (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
         (*stats).pages_free = meta.free_pages();
-        (*stats).num_index_tuples = meta.segments.iter().map(|s| (s.docs - s.dead) as f64).sum::<f64>()
+        (*stats).num_index_tuples = meta.segments(index).iter().map(|s| (s.docs - s.dead) as f64).sum::<f64>()
             + (meta.active.docs + meta.sealed.docs) as f64;
         stats
     }

@@ -13,13 +13,13 @@ const ILIKE_COST: f64 = 4.0;
 const ILIKE_STRATEGY: u32 = 2;
 const EQUAL_STRATEGY: u32 = 3;
 
-/// Time to map occurrences to rows. Constants measured with calibrate.py: CPU
+/// Time to map occurrences to rows. Measured constants: CPU
 /// work per occurrence, plus page pins, which are paid once per page if the
 /// whole index fits in the pin cache and per occurrence if not.
-fn locate_ns(occurrences: f64, segments: &[OpenSegment]) -> f64 {
+fn locate_ns(occurrences: f64, segments: &[OpenSegment], max_slots: usize) -> f64 {
     let pages: f64 = segments.iter().map(|s| s.fm.pages() as f64).sum();
     let mut pins = occurrences * 1400.0;
-    if pages <= Pages::max_slots() as f64 {
+    if pages <= max_slots as f64 {
         pins = pins.min(pages * 170.0);
     }
     occurrences * 400.0 + pins
@@ -57,7 +57,10 @@ enum Plan {
 fn plan(pages: &mut Pages, segments: &[OpenSegment], patterns: &[Option<Like>]) -> Plan {
     let mut best: Option<(Vec<Vec<Match>>, u64)> = None;
     for (run, like) in patterns.iter().flatten().flat_map(|l| l.runs.iter().map(move |r| (r, l))) {
-        let find = |s: &OpenSegment| s.fm.find(&mut s.store(pages), run, like.fold.as_deref());
+        let find = |s: &OpenSegment| {
+            pgrx::check_for_interrupts();
+            s.fm.find(&mut s.store(pages), run, like.fold.as_deref())
+        };
         let matches: Vec<Vec<Match>> = segments.iter().map(find).collect();
         let count = matches.iter().flatten().map(|m| m.range.count()).sum();
         if best.as_ref().is_none_or(|b| count < b.1) {
@@ -71,7 +74,7 @@ fn plan(pages: &mut Pages, segments: &[OpenSegment], patterns: &[Option<Like>]) 
             // Lower-casing the text makes ILIKE several times slower than LIKE.
             let slower = if patterns.iter().flatten().any(|l| l.fold.is_some()) { ILIKE_COST } else { 1.0 };
             let recheck = if exact { 0.0 } else { recheck_ns(n.min(docs), n, segments) };
-            if locate_ns(n, segments) + recheck * slower <= recheck_ns(docs, n, segments) * slower {
+            if locate_ns(n, segments, pages.max_slots()) + recheck * slower <= recheck_ns(docs, n, segments) * slower {
                 Plan::Run { matches, count, exact }
             } else {
                 Plan::Everything
@@ -123,7 +126,7 @@ pub unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *m
         let mut pages = Pages::new(index);
         // One copy of the metapage gives one consistent view of the index.
         let meta = Meta::read(index);
-        let segments = OpenSegment::all(&mut pages, &meta);
+        let segments = OpenSegment::all(&mut pages, &meta.segments(index));
         let mut added = 0;
         match plan(&mut pages, &segments, &patterns) {
             Plan::Everything => {
@@ -170,16 +173,7 @@ pub unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *m
             let tids: Vec<_> = hits.map(|(tid, _)| tid).collect();
             added += add(tbm, tids.iter().map(|t| &t[..]), !exact);
         }
-        // On a primary, blocks a scan may be reading are never reused. A standby
-        // replays the reuse without knowing about this scan.
-        if pg_sys::RecoveryInProgress() && Meta::read(index).reuses != meta.reuses {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
-                "canceling statement due to conflict with recovery",
-                "The fmindex changed during the scan. Retry the query."
-            );
-        }
+        meta.check_conflict(index);
         added
     }
 }
@@ -262,7 +256,7 @@ pub unsafe extern "C-unwind" fn amcostestimate(
             {
                 let mut pages = Pages::new(index);
                 let meta = Meta::read(index);
-                let segments = OpenSegment::all(&mut pages, &meta);
+                let segments = OpenSegment::all(&mut pages, &meta.segments(index));
                 let docs = doc_count(&segments);
                 let patterns = constant_patterns(path);
                 let lookup = LOOKUP_NS * patterns.as_deref().map_or(20.0, lookup_bytes);
@@ -281,7 +275,8 @@ pub unsafe extern "C-unwind" fn amcostestimate(
                 };
                 if let Some((occurrences, exact)) = estimate {
                     let rows = occurrences.min(docs);
-                    let mut ns = (20_000.0 + lookup) * segments.len() as f64 + locate_ns(occurrences, &segments);
+                    let mut ns = (20_000.0 + lookup) * segments.len() as f64
+                        + locate_ns(occurrences, &segments, pages.max_slots());
                     if !exact {
                         ns += recheck_ns(rows, occurrences, &segments);
                     }

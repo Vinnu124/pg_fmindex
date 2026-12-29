@@ -2,7 +2,7 @@
 
 use crate::fm::Builder;
 use crate::maintain::{after_insert, memory_limit};
-use crate::meta::{MAX_SEGMENTS, Meta, SegmentRef};
+use crate::meta::{Extent, Meta, SegmentRef, emit_list, list_pages};
 use crate::pending;
 use crate::storage::*;
 use pgrx::{pg_sys, prelude::*};
@@ -21,14 +21,6 @@ impl BuildState {
     unsafe fn flush(&mut self) {
         if self.tids.is_empty() {
             return;
-        }
-        if self.segments.len() == MAX_SEGMENTS {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-                "fmindex: too many segments",
-                "Raise maintenance_work_mem so that each segment covers more text."
-            );
         }
         let (index, builder) = (self.index, std::mem::take(&mut self.builder));
         let (docs, text) = (self.tids.len(), builder.text_len() as u32);
@@ -114,8 +106,17 @@ pub unsafe extern "C-unwind" fn ambuild(
             std::ptr::null_mut(),
         );
         st.flush();
+        let mut list = Extent { start: 0, len: list_pages(&st.segments) };
+        if list.len > 0 {
+            let mut first = None;
+            emit_list(&st.segments, |p| {
+                let block = append_page(index, pg_sys::ForkNumber::MAIN_FORKNUM, p);
+                first.get_or_insert(block);
+            });
+            list.start = first.unwrap_or_default();
+        }
         let mut meta = Meta::default();
-        meta.segments = st.segments;
+        meta.set_segments(&st.segments, list);
         let meta = meta.encode();
         let first = Locked::exclusive(index, 0);
         contents(pg_sys::BufferGetPage(first.0)).copy_from_slice(&meta);

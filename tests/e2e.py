@@ -1,6 +1,6 @@
 """Crash, concurrency and replication tests. Every index result must equal a sequential scan's.
 
-    cargo pgrx install --release && python3 tests/e2e.py [basic|crash|inserts|stress|standby]
+    cargo pgrx install --release && python3 tests/e2e.py [basic|crash|inserts|limits|stress|standby]
 
 Starts temporary Postgres servers with the binaries of $PG_CONFIG (default: pg_config
 on the PATH) and removes them afterwards. Needs `pip install 'psycopg[binary]'`.
@@ -61,6 +61,10 @@ class Server:
                 os.kill(p, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    def stop(self):
+        """Unlike kill, frees the shared memory, of which macOS allows only 32 pieces."""
+        subprocess.run([f"{BIN}/pg_ctl", "-D", self.data, "-m", "immediate", "-w", "stop"], capture_output=True)
 
     def connect(self):
         for _ in range(120):
@@ -261,6 +265,70 @@ def inserts():
     print("ok inserts:", c.execute("SELECT * FROM fmindex_stats('t_ins_idx')").fetchone(), flush=True)
 
 
+def run_each(c, *statements):
+    """VACUUM cannot share a call with other statements."""
+    for s in statements:
+        c.execute(s)
+
+
+def limits():
+    """Little maintenance_work_mem, few buffers for temporary tables, and large segments full of deleted rows."""
+    c = connect()
+    text = "(SELECT string_agg(md5(g::text || i), ' ') FROM generate_series(1, 30) i)"
+
+    def stats(index):
+        return c.execute(f"SELECT segments, rows, dead_rows, text_bytes FROM fmindex_stats('{index}')").fetchone()
+
+    def compare(table):
+        for _ in range(15):
+            check(c, table, f"s LIKE '%{''.join(rng.choices('0123456789abcdef', k=4))}%'")
+
+    # More segments than fit in the metapage.
+    c.execute("SET maintenance_work_mem='1MB'")
+    c.execute(f"CREATE TABLE t_built AS SELECT g id, {text} s FROM generate_series(1, 60000) g; "
+              "CREATE INDEX t_built_idx ON t_built USING fmindex (s)")
+    c.execute("CREATE TABLE t_grown(id int, s text); CREATE INDEX t_grown_idx ON t_grown USING fmindex (s); "
+              "SET fmindex.pending_list_limit='64kB'")
+    c.execute(f"INSERT INTO t_grown SELECT g, {text} FROM generate_series(1, 25000) g")
+    for table in ("t_built", "t_grown"):
+        before = stats(f"{table}_idx")[0]
+        assert before > 300, before
+        compare(table)
+        run_each(c, f"DELETE FROM {table} WHERE id % 10 = 0", f"VACUUM {table}", f"INSERT INTO {table} SELECT -id, s FROM {table} WHERE id % 50 = 1")
+        compare(table)
+    c = restart()
+    for table in ("t_built", "t_grown"):
+        compare(table)
+        leaked = c.execute(f"SELECT fmindex_check('{table}_idx')").fetchone()[0]
+        many = stats(f"{table}_idx")[0]
+        run_each(c, "SET maintenance_work_mem='1GB'", f"VACUUM {table}")
+        few = stats(f"{table}_idx")[0]
+        assert few <= 8, few
+        compare(table)
+        print(f"ok {table}: {many} segments, {leaked} blocks leaked, {few} segments after VACUUM with more memory", flush=True)
+
+    c = connect()  # temp_buffers can only be set before the first temporary table
+    c.execute(f"SET temp_buffers='800kB'; CREATE TEMP TABLE t_temp AS SELECT g id, {text} s FROM generate_series(1, 10000) g; "
+              "CREATE INDEX ON t_temp USING fmindex (s)")
+    check(c, "t_temp", "s LIKE '%ab%'")
+    compare("t_temp")
+    run_each(c, "INSERT INTO t_temp SELECT -id, s FROM t_temp", "DELETE FROM t_temp WHERE id % 3 = 0", "VACUUM t_temp")
+    compare("t_temp")
+    print("ok temporary table larger than temp_buffers", flush=True)
+
+    c.execute(f"CREATE TABLE t_dead AS SELECT g id, {text} s FROM generate_series(1, 20000) g; "
+              "CREATE INDEX t_dead_idx ON t_dead USING fmindex (s); SET maintenance_work_mem='1MB'")
+    run_each(c, "DELETE FROM t_dead WHERE id % 5 < 2", "VACUUM t_dead")
+    assert stats("t_dead_idx")[2] == 8000  # not worth going over maintenance_work_mem yet
+    run_each(c, "DELETE FROM t_dead WHERE id % 5 < 4", "VACUUM t_dead")
+    segments, rows, dead, size = stats("t_dead_idx")
+    assert (segments, rows, dead) == (1, 4000, 0) and size < 5_000_000, stats("t_dead_idx")
+    compare("t_dead")
+    run_each(c, "DELETE FROM t_dead", "VACUUM t_dead")
+    assert stats("t_dead_idx") == (0, 0, 0, 0), stats("t_dead_idx")
+    print("ok deleted text leaves segments larger than maintenance_work_mem", flush=True)
+
+
 def loop(stop, errors, fn, *args):
     try:
         conn = connect()
@@ -392,12 +460,12 @@ def standby(tmp):
         checks += compared
         print(f"ok standby: {compared} comparisons, {conflicts} recovery conflicts, then promoted and written to", flush=True)
     finally:
-        replica.kill()
+        replica.stop()
 
 
 PARTS = {"basic": lambda tmp: basic(False), "crash": lambda tmp: basic(True), "inserts": lambda tmp: inserts(),
-         "stress": lambda tmp: stress(), "standby": standby}
-for part in sys.argv[1:] or ["crash", "inserts", "stress", "standby"]:
+         "limits": lambda tmp: limits(), "stress": lambda tmp: stress(), "standby": standby}
+for part in sys.argv[1:] or ["crash", "inserts", "limits", "stress", "standby"]:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         primary = Server(tmp, "primary")
         try:
@@ -406,6 +474,6 @@ for part in sys.argv[1:] or ["crash", "inserts", "stress", "standby"]:
             log = open(f"{primary.data}.log").read()
             assert not any(w in log for w in ("PANIC", "REINDEX the index", "terminated by signal")), log[-3000:]
         finally:
-            primary.kill()
+            primary.stop()
     print(f"ok {part}", flush=True)
 print(f"ALL OK: {checks} index-vs-seqscan comparisons")
