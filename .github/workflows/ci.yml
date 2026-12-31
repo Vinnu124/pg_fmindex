@@ -1,7 +1,10 @@
 name: CI
 on:
-  push: { branches: [main] }
-  pull_request:
+  push: { branches: [main], paths-ignore: ["**.md"] }
+  pull_request: { paths-ignore: ["**.md"] }
+
+# A new push replaces a run that is still going.
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
 
 permissions:
   contents: read
@@ -29,14 +32,21 @@ jobs:
           # cargo pgrx installs the extension as the current user
           sudo chmod -R a+w "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
 
-      - name: Install Rust and cargo-pgrx
+      - name: Install Rust
         run: |
           rustup toolchain install 1.99.1 --profile minimal -c rustfmt -c clippy
           rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "pg${{ matrix.pg }}", cache-on-failure: true }
+
+      - name: Install cargo-pgrx
+        run: |
           cargo install --locked cargo-pgrx --version 0.20.1
           cargo pgrx init "--pg$PG" "$PG_CONFIG"
 
       - name: Lint
+        if: matrix.pg == 19
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --no-default-features --features "pg$PG" -- -D warnings
@@ -49,4 +59,4 @@ jobs:
           cargo pgrx install --release --no-default-features --features "pg$PG" --pg-config "$PG_CONFIG"
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install 'psycopg[binary]'
-          /tmp/venv/bin/python tests/e2e.py
+          printf '%s\n' crash standby stress limits inserts | xargs -P 3 -I{} /tmp/venv/bin/python tests/e2e.py {}
