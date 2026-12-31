@@ -2,14 +2,14 @@
   "name": "pg_fmindex",
   "abstract": "Fast LIKE and ILIKE substring search",
   "description": "An index access method, based on the FM-index, that finds any substring with LIKE and ILIKE, along with prefix, suffix and multi-part patterns. Supports inserts, updates, VACUUM, crash recovery and streaming replication.",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "maintainer": ["Vinayak Sandur"],
   "license": "apache_2_0",
   "provides": {
     "pg_fmindex": {
       "file": "src/lib.rs",
       "docfile": "README.md",
-      "version": "0.2.0"
+      "version": "0.1.0"
     }
   },
   "prereqs": { "runtime": { "requires": { "PostgreSQL": "16.0.0" } } },

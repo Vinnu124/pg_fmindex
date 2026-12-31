@@ -1,0 +1,54 @@
+# To release: update CHANGELOG.md and the version in Cargo.toml and META.json, then
+#   git tag v0.1.0 && git push origin v0.1.0
+name: Release
+on:
+  push: { tags: ["v*"] }
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        pg: [16, 17, 18, 19]
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      PG: ${{ matrix.pg }}
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Postgres, Rust and cargo-pgrx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common libclang-dev
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-$PG" "postgresql-server-dev-$PG"
+          rustup default 1.99.1
+          cargo install --locked cargo-pgrx --version 0.20.1
+          cargo pgrx init "--pg$PG" "$PG_CONFIG"
+
+      - name: Build
+        run: |
+          cargo pgrx package --no-default-features --features "pg$PG" --pg-config "$PG_CONFIG" --out-dir out
+          tar -czf "pg_fmindex-$GITHUB_REF_NAME-pg$PG-linux-$(uname -m).tar.gz" --owner=0 --group=0 --mode=go-w -C out usr
+
+      - uses: actions/upload-artifact@v4
+        with: { name: "pg${{ matrix.pg }}-${{ matrix.os }}", path: "*.tar.gz" }
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Create a draft release with the notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = $2 == v; next} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --notes-file notes.md dist/*

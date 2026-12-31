@@ -31,7 +31,7 @@ that match. One index serves `LIKE`, `ILIKE` and `=`.
 
 50,000 movie reviews (about 1,300 characters each), median time:
 
-| Search | Rows found | No index | pg_trgm | 4-gram index | **pg_fmindex** |
+| Search | Rows found | No index | pg_trgm (GIN) | 4-gram index | **pg_fmindex** |
 |---|---|---|---|---|---|
 | `LIKE '%popcorn%'` | 208 | 109 ms | 1.4 ms | 1.3 ms | **1.5 ms** |
 | `LIKE '%waste of time%'` | 675 | 108 ms | 40 ms | 3.1 ms | **2.5 ms** |
@@ -42,7 +42,7 @@ that match. One index serves `LIKE`, `ILIKE` and `=`.
 
 1 million customer emails:
 
-| Search | Rows found | No index | pg_trgm | Biscuit | **pg_fmindex** |
+| Search | Rows found | No index | pg_trgm (GIN) | Biscuit | **pg_fmindex** |
 |---|---|---|---|---|---|
 | `LIKE '%priya.sharma%'` | 162 | 68 ms | 4.1 ms | 80 ms | **0.6 ms** |
 | `ILIKE '%priya.sharma%'` | 203 | 383 ms | 3.9 ms | 82 ms | **0.7 ms** |
@@ -51,18 +51,21 @@ that match. One index serves `LIKE`, `ILIKE` and `=`.
 
 Whole value with `=`:
 
-| Search | No index | B-tree | Hash index | pg_trgm | **pg_fmindex** |
+| Search | No index | B-tree | Hash index | pg_trgm (GIN) | **pg_fmindex** |
 |---|---|---|---|---|---|
 | One email out of 1 million | 33 ms | 0.3 ms | 0.3 ms | 12 ms | **0.5 ms** |
 | One full review out of 50,000 | 3.2 ms | cannot index values this long | 0.4 ms | 34 ms | **0.5 ms** |
 
 Adding 25,000 reviews to an indexed table, 100 at a time:
 
-| | No index | pg_trgm | 4-gram index | **pg_fmindex** |
+| | No index | pg_trgm (GIN) | 4-gram index | **pg_fmindex** |
 |---|---|---|---|---|
 | Rows per second | 113,000 | 4,000 | 900 | **12,200** |
 | WAL written | 32 MB | 523 MB | 3,855 MB | **143 MB** |
 | Index size (50,000 reviews) | | 60 MB | 177 MB | **100 MB** |
+
+With default settings it skips pg_fmindex for `ending` and reads the whole table instead.
+Set `random_page_cost = 1.1`, as is usual for SSDs, and it picks the index.
 
 **When it helps most:** phrases, `ILIKE` on longer text, long documents, and tables
 with many inserts. **When it does not:** if you only ever use `=`,
