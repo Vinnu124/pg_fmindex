@@ -109,19 +109,15 @@ For another version, for example 17, use `--pg17` in the second command and add
 
 - **Beta.** Tested with concurrent writes, server kills and replication, but not in
   production yet.
-- Speeds up `LIKE`, `ILIKE`, `=` and `IN` on `text` and `varchar` columns, one column
-  per index. Other searches, such as regex (`~`), still work but do not use it.
-- On SSDs, set `random_page_cost = 1.1`. With the default of 4, Postgres may skip
-  the index for common words.
-- Raise `maintenance_work_mem` before indexing a large table. It limits the size of a
-  segment (64 MB allows 11 MB of text), and a search has to look into every segment.
-- VACUUM can use more than `maintenance_work_mem` to clean up a segment that was built
-  with a higher setting: about 6x the segment's text, once half of its rows are deleted.
-- The index takes 0.8-1.8x the size of the text. The file can reach twice its live
-  size after merges. `REINDEX` shrinks it.
-- A search on a standby can fail with "conflict with recovery". Retry it.
+- Works on `text` and `varchar`, one column per index. For a regex, add a `LIKE` with
+  text that every match contains: `body ~ 'waste of (time|money)' AND body LIKE '%waste of %'`.
+- On SSDs, set `random_page_cost = 1.1`, or Postgres may skip the index for common words.
+- For large tables, raise `maintenance_work_mem` before creating the index. Searches are
+  then faster.
+- The index takes about 1-2x the size of the text. `REINDEX` shrinks it after many changes.
+- On a standby, retry a search that fails with "conflict with recovery".
 
-| Function | |
+| Function (index owner only) | |
 |---|---|
 | `fmindex_stats('index')` | segments, rows, pending rows, free pages |
 | `fmindex_compact('index')` | flush and merge now, for example after a bulk load |
