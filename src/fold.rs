@@ -18,9 +18,12 @@ pub struct Variant {
     pub loose: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Fold {
     utf8: bool,
+    /// `lower` for single bytes, because most text is ASCII and a hash lookup
+    /// per character is slow. `SLOW` if it takes more than this table.
+    bytes: [u8; 256],
     /// Characters that `lower` changes, and what they turn into.
     lower: HashMap<char, char>,
     /// The reverse, without the character itself.
@@ -29,10 +32,14 @@ pub struct Fold {
     breaks: HashSet<char>,
 }
 
+/// Not a byte of any UTF-8 text.
+const SLOW: u8 = 0xff;
+
 impl Fold {
     /// From every character together with its lower case.
     fn new<'a>(utf8: bool, pairs: impl Iterator<Item = (char, &'a str)>) -> Self {
-        let mut fold = Fold { utf8, ..Default::default() };
+        let (lower, variants, breaks) = Default::default();
+        let mut fold = Fold { utf8, bytes: [SLOW; 256], lower, variants, breaks };
         for (c, lowered) in pairs {
             let mut to = lowered.chars();
             let Some(first) = to.next() else { continue };
@@ -51,6 +58,20 @@ impl Fold {
         // The lower case of a sigma depends on its position in the word.
         if fold.lower.get(&'Σ') == Some(&'σ') {
             fold.add('ς', 'σ', true);
+        }
+        for b in 0..=255u8 {
+            let to = fold.lower.get(&(b as char)).copied().unwrap_or(b as char);
+            fold.bytes[b as usize] = match b {
+                128.. if utf8 => SLOW,
+                128.. => b,
+                _ => {
+                    if to.is_ascii() {
+                        to as u8
+                    } else {
+                        SLOW
+                    }
+                }
+            };
         }
         fold
     }
@@ -86,17 +107,29 @@ impl Fold {
 
     /// Folds a text the way [`Fold::searchable`] folds patterns.
     pub fn apply(&self, text: &[u8]) -> Vec<u8> {
-        let one = |c: char| self.lower.get(&c).copied().unwrap_or(c);
         let mut out = Vec::with_capacity(text.len() + 4);
-        if self.utf8 {
-            for chunk in text.utf8_chunks() {
-                for c in chunk.valid().chars() {
-                    out.extend_from_slice(one(c).encode_utf8(&mut [0; 4]).as_bytes());
+        if !self.utf8 {
+            out.extend(text.iter().map(|&b| self.bytes[b as usize]));
+            return out;
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let fast = rest.iter().position(|&b| self.bytes[b as usize] == SLOW).unwrap_or(rest.len());
+            out.extend(rest[..fast].iter().map(|&b| self.bytes[b as usize]));
+            rest = &rest[fast..];
+            let Some(&first) = rest.first() else { break };
+            let char = rest.get(..self.char_len(first)).and_then(|c| std::str::from_utf8(c).ok()?.chars().next());
+            match char {
+                Some(c) => {
+                    let to = self.lower.get(&c).copied().unwrap_or(c);
+                    out.extend_from_slice(to.encode_utf8(&mut [0; 4]).as_bytes());
+                    rest = &rest[c.len_utf8()..];
                 }
-                out.extend_from_slice(chunk.invalid());
+                None => {
+                    out.push(first); // invalid UTF-8 stays as it is
+                    rest = &rest[1..];
+                }
             }
-        } else {
-            out.extend(text.iter().map(|&b| if b.is_ascii() { one(b as char) as u8 } else { b }));
         }
         out
     }
@@ -166,7 +199,9 @@ pub mod tests {
         let loose = |c| f.variants(c).iter().map(|v| v.loose).collect::<Vec<_>>();
         assert_eq!((loose('k'), loose('i')), (vec![false, false], vec![false, true]));
         assert_eq!((f.searchable("ς".as_bytes()), f.searchable("\u{307}".as_bytes())), (Some('σ'), None));
+        assert_eq!(f.apply(b"A\xe9A\xc3"), b"a\xe9a\xc3"); // invalid UTF-8
         let turkish = fold(&[('I', "ı"), ('İ', "i")]);
         assert_eq!((turkish.searchable(b"i"), turkish.searchable(b"x")), (None, Some('x')));
+        assert_eq!(turkish.apply("xIİi".as_bytes()), "xıii".as_bytes());
     }
 }
