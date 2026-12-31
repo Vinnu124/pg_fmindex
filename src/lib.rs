@@ -96,6 +96,16 @@ fn check_is_fmindex(rel: &PgRelation) {
     }
 }
 
+fn check_is_owner(index: &PgRelation) {
+    if !unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, index.oid(), pg_sys::GetUserId()) } {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!("must be owner of index {}", index.name())
+        );
+    }
+}
+
 /// Flushes pending rows and merges segments now, as VACUUM would.
 #[pg_extern(volatile, strict)]
 fn fmindex_compact(index: PgRelation) {
@@ -108,13 +118,7 @@ fn fmindex_compact(index: PgRelation) {
                 "cannot compact an index during recovery"
             );
         }
-        if !pg_sys::object_ownercheck(pg_sys::RelationRelationId, index.oid(), pg_sys::GetUserId()) {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
-                format!("must be owner of index {}", index.name())
-            );
-        }
+        check_is_owner(&index);
         pg_sys::LockRelationOid(index.oid(), pg_sys::RowExclusiveLock as i32);
         maintain::compact(index.as_ptr());
     }
@@ -125,6 +129,7 @@ fn fmindex_compact(index: PgRelation) {
 #[pg_extern(volatile, strict)]
 fn fmindex_check(index: PgRelation) -> i64 {
     check_is_fmindex(&index);
+    check_is_owner(&index);
     unsafe { maintain::check(index.as_ptr()) as i64 }
 }
 
@@ -145,6 +150,7 @@ fn fmindex_stats(
     ),
 > {
     check_is_fmindex(&index);
+    check_is_owner(&index);
     let m = unsafe { meta::Meta::read(index.as_ptr()) };
     let segments = unsafe { m.segments(index.as_ptr()) };
     let sum = |f: fn(&meta::SegmentRef) -> u32| segments.iter().map(|s| f(s) as i64).sum::<i64>();
@@ -269,6 +275,39 @@ mod tests {
                 run("SELECT fmindex_compact('t_idx')");
             }
         }
+    }
+
+    #[pg_test(error = "must be owner of index t_idx")]
+    fn stats_are_for_the_owner() {
+        setup(1);
+        run("CREATE ROLE fmindex_eve; SET LOCAL ROLE fmindex_eve");
+        run("SELECT * FROM fmindex_stats('t_idx')");
+    }
+
+    #[pg_test(error = "must be owner of index t_idx")]
+    fn check_is_for_the_owner() {
+        setup(1);
+        run("CREATE ROLE fmindex_eve; SET LOCAL ROLE fmindex_eve");
+        run("SELECT fmindex_check('t_idx')");
+    }
+
+    #[pg_test]
+    fn plans_do_not_reveal_hidden_rows() {
+        setup(5000);
+        run("INSERT INTO t (s) SELECT 'secret' FROM generate_series(1, 20)");
+        run("SELECT fmindex_compact('t_idx')");
+        run("CREATE ROLE fmindex_eve; GRANT SELECT ON t TO fmindex_eve");
+        let plan = |value: &str| {
+            run("SET LOCAL enable_seqscan = off; SET LOCAL ROLE fmindex_eve");
+            let q = format!("EXPLAIN (FORMAT JSON) SELECT * FROM t WHERE s = '{value}'");
+            let plan = Spi::get_one::<pgrx::Json>(&q).unwrap().unwrap().0.to_string();
+            run("RESET ROLE");
+            assert!(plan.contains("t_idx"), "{plan}");
+            plan.replace(value, "")
+        };
+        assert_ne!(plan("secret"), plan("absent"));
+        run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY mine ON t USING (id <= 5000)");
+        assert_eq!(plan("secret"), plan("absent"));
     }
 
     #[pg_test(error = "\"t\" is not an fmindex index")]

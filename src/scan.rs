@@ -234,7 +234,8 @@ unsafe fn constant_patterns(path: *mut pg_sys::IndexPath) -> Option<Vec<Option<L
 }
 
 /// Counting occurrences costs microseconds, so the planner gets a real count
-/// rather than a guess.
+/// rather than a guess. Except where row-level security or a security barrier
+/// view hides rows: there EXPLAIN would reveal how many hidden rows match.
 #[pg_guard]
 pub unsafe extern "C-unwind" fn amcostestimate(
     root: *mut pg_sys::PlannerInfo,
@@ -260,9 +261,10 @@ pub unsafe extern "C-unwind" fn amcostestimate(
                 let docs = doc_count(&segments);
                 let patterns = constant_patterns(path);
                 let lookup = LOOKUP_NS * patterns.as_deref().map_or(20.0, lookup_bytes);
+                let patterns = patterns.filter(|_| (*root).qual_security_level == 0);
                 let estimate = match patterns {
                     None => {
-                        // Not known yet, as in joins: use the planner's guess.
+                        // Not known yet, as in joins, or not to be revealed: use the planner's guess.
                         let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
                         let (rel, join) = (rel.relid as i32, pg_sys::JoinType::JOIN_INNER);
                         let sel = pg_sys::clauselist_selectivity(root, quals, rel, join, std::ptr::null_mut());
